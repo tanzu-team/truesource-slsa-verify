@@ -1,0 +1,152 @@
+name: 'Broadcom TrueSource SLSA Verify'
+description: 'Scans Maven (target/deps) or Gradle (build/deps) dependencies, downloads Sigstore SLSA provenance attestations from Broadcom Artifactory, and cryptographically verifies them against the Broadcom Build Factory public key.'
+
+inputs:
+  deps-dir:
+    description: 'Dependency directory (or comma/newline-separated paths). Auto-detects target/deps (Maven) and build/deps (Gradle) when omitted.'
+    required: false
+    default: ''
+  repository-urls:
+    description: 'Comma or newline-separated Broadcom Artifactory / Maven repository base URLs to search for .attestation.sigstore.json bundles.'
+    required: false
+    default: |
+      https://packages.broadcom.com/artifactory/spring-enterprise
+      https://packages.broadcom.com/artifactory/tanzu-spring-dependencies
+  registry-username:
+    description: 'Broadcom Support Portal email address used with registry-token for HTTP Basic Auth against Broadcom hosted packages.'
+    required: false
+    default: ''
+  registry-token:
+    description: 'Broadcom Registry Token used to authenticate with Broadcom hosted package repositories (Basic Auth with registry-username, or Bearer token if registry-username is omitted).'
+    required: false
+    default: ''
+  public-key-url:
+    description: 'URL of the Broadcom Build Factory PEM public key.'
+    required: false
+    default: 'https://storage.googleapis.com/tanzu-signing-bucket/build-factory/public-key.pem'
+  public-key-path:
+    description: 'Local path to a PEM public key file (overrides public-key-url when set).'
+    required: false
+    default: ''
+  predicate-type:
+    description: 'Expected in-toto SLSA predicateType.'
+    required: false
+    default: 'https://slsa.dev/provenance/v1'
+  fail-on-missing:
+    description: 'Fail if any scanned dependency has no attestation in the configured Broadcom repositories. Cryptographic verification failures always fail.'
+    required: false
+    default: 'false'
+  ignore-patterns:
+    description: 'Comma or newline-separated glob patterns (matched against filename or groupId:artifactId:version) to exclude from verification.'
+    required: false
+    default: ''
+  attestations-dir:
+    description: 'Optional directory path to save downloaded .attestation.sigstore.json bundles.'
+    required: false
+    default: ''
+  report-path:
+    description: 'Path to write a JSON verification report.'
+    required: false
+    default: 'slsa-verification-report.json'
+  max-workers:
+    description: 'Maximum concurrent download and verification workers.'
+    required: false
+    default: '8'
+  python-version:
+    description: 'Python version to use for running the verifier.'
+    required: false
+    default: '3.12'
+
+outputs:
+  verified-count:
+    description: 'Number of dependencies whose SLSA provenance passed cryptographic verification.'
+    value: ${{ steps.verify.outputs.verified-count }}
+  warning-count:
+    description: 'Number of dependencies not found in Broadcom repositories or missing attestations.'
+    value: ${{ steps.verify.outputs.warning-count }}
+  failed-count:
+    description: 'Number of dependencies that failed SLSA provenance verification.'
+    value: ${{ steps.verify.outputs.failed-count }}
+  total-count:
+    description: 'Total number of dependency JARs scanned.'
+    value: ${{ steps.verify.outputs.total-count }}
+  report-path:
+    description: 'Path to the generated JSON verification report.'
+    value: ${{ steps.verify.outputs.report-path }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install verifier dependencies
+      shell: bash
+      run: |
+        set -euo pipefail
+        VENV_DIR="${RUNNER_TEMP}/truesource-slsa-verify-venv"
+        python -m venv "${VENV_DIR}"
+        if [[ -x "${VENV_DIR}/bin/python" ]]; then
+          VENV_PYTHON="${VENV_DIR}/bin/python"
+        else
+          VENV_PYTHON="${VENV_DIR}/Scripts/python.exe"
+        fi
+        "${VENV_PYTHON}" -m pip install --quiet --upgrade pip
+        "${VENV_PYTHON}" -m pip install --quiet -r "${{ github.action_path }}/requirements.txt"
+
+    - name: Verify SLSA Provenance for Dependencies
+      id: verify
+      shell: bash
+      env:
+        BROADCOM_REGISTRY_USERNAME: ${{ inputs.registry-username }}
+        BROADCOM_REGISTRY_TOKEN: ${{ inputs.registry-token }}
+        INPUT_DEPS_DIR: ${{ inputs.deps-dir }}
+        INPUT_REPOSITORY_URLS: ${{ inputs.repository-urls }}
+        INPUT_PUBLIC_KEY_URL: ${{ inputs.public-key-url }}
+        INPUT_PUBLIC_KEY_PATH: ${{ inputs.public-key-path }}
+        INPUT_PREDICATE_TYPE: ${{ inputs.predicate-type }}
+        INPUT_FAIL_ON_MISSING: ${{ inputs.fail-on-missing }}
+        INPUT_IGNORE_PATTERNS: ${{ inputs.ignore-patterns }}
+        INPUT_ATTESTATIONS_DIR: ${{ inputs.attestations-dir }}
+        INPUT_REPORT_PATH: ${{ inputs.report-path }}
+        INPUT_MAX_WORKERS: ${{ inputs.max-workers }}
+      run: |
+        set -euo pipefail
+        VENV_DIR="${RUNNER_TEMP}/truesource-slsa-verify-venv"
+        if [[ -x "${VENV_DIR}/bin/python" ]]; then
+          VENV_PYTHON="${VENV_DIR}/bin/python"
+        else
+          VENV_PYTHON="${VENV_DIR}/Scripts/python.exe"
+        fi
+
+        ARGS=(
+          --public-key-url "${INPUT_PUBLIC_KEY_URL}"
+          --predicate-type "${INPUT_PREDICATE_TYPE}"
+          --max-workers "${INPUT_MAX_WORKERS}"
+        )
+
+        if [[ -n "${INPUT_DEPS_DIR}" ]]; then
+          ARGS+=(--deps-dir "${INPUT_DEPS_DIR}")
+        fi
+        if [[ -n "${INPUT_REPOSITORY_URLS}" ]]; then
+          ARGS+=(--repository-urls "${INPUT_REPOSITORY_URLS}")
+        fi
+        if [[ -n "${INPUT_PUBLIC_KEY_PATH}" ]]; then
+          ARGS+=(--public-key-path "${INPUT_PUBLIC_KEY_PATH}")
+        fi
+        if [[ "${INPUT_FAIL_ON_MISSING}" == "true" ]]; then
+          ARGS+=(--fail-on-missing)
+        fi
+        if [[ -n "${INPUT_IGNORE_PATTERNS}" ]]; then
+          ARGS+=(--ignore-patterns "${INPUT_IGNORE_PATTERNS}")
+        fi
+        if [[ -n "${INPUT_ATTESTATIONS_DIR}" ]]; then
+          ARGS+=(--attestations-dir "${INPUT_ATTESTATIONS_DIR}")
+        fi
+        if [[ -n "${INPUT_REPORT_PATH}" ]]; then
+          ARGS+=(--report-path "${INPUT_REPORT_PATH}")
+        fi
+
+        "${VENV_PYTHON}" "${{ github.action_path }}/verify_provenance.py" "${ARGS[@]}"
